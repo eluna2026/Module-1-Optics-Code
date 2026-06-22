@@ -1,0 +1,433 @@
+import sys
+import os
+import inspect
+import time
+import numpy as np
+import cv2
+
+# --- Newport & Pylon Imports ---
+import clr
+from pypylon import pylon 
+from System.Text import StringBuilder
+
+# --- PyQt6 Imports ---
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QLabel, QVBoxLayout,
+    QHBoxLayout, QPushButton, QTabWidget, QToolButton, QDialog,
+    QFormLayout, QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox,
+    QDialogButtonBox, QFrame, QTextEdit
+)
+from PyQt6.QtCore import Qt, pyqtSignal, QThread
+from PyQt6.QtGui import QImage, QPixmap
+
+# ==========================================
+# NEWPORT DLL CONFIGURATION
+# ==========================================
+strCurrFile = os.path.abspath(inspect.stack()[0][1])
+strPathDllFolder = os.path.dirname(strCurrFile)
+sys.path.append(strPathDllFolder)
+
+try:
+    clr.AddReference("UsbDllWrap")
+    from Newport.USBComm import *
+except Exception as e:
+    print(f"Warning: Could not load Newport DLL. {e}")
+
+# ==========================================
+# 1. IMAGE & HARDWARE FUNCTIONS (Your stable tracking logic)
+# ==========================================
+def find_iris_grid(image):
+    if len(image.shape) == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image.copy()
+
+    gray = cv2.medianBlur(gray, 5)
+    circles = cv2.HoughCircles(
+        gray, cv2.HOUGH_GRADIENT, dp=1, minDist=100, 
+        param1=50, param2=30, minRadius=50, maxRadius=400
+    )
+
+    if circles is not None:
+        circles = np.uint16(np.around(circles))
+        first_circle = circles[0][0]
+        iris_x, iris_y, radius = int(first_circle[0]), int(first_circle[1]), int(first_circle[2])
+        
+        cv2.circle(image, (iris_x, iris_y), radius, (0, 255, 0), 2)
+        cv2.circle(image, (iris_x, iris_y), 5, (0, 0, 255), -1)
+        return iris_x, iris_y, radius
+    return None, None, None
+
+def find_laser_center(image, iris_x=None, iris_y=None, radius=None):
+    if len(image.shape) == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image.copy()
+        
+    if iris_x is not None and iris_y is not None and radius is not None:
+        mask = np.zeros_like(gray)
+        cv2.circle(mask, (iris_x, iris_y), int(radius - 15), 255, -1)
+        gray = cv2.bitwise_and(gray, mask)
+        
+    min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(gray)
+    
+    if max_val < 200: return None, None
+
+    _, thresh = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY)
+    M = cv2.moments(thresh)
+    
+    if M["m00"] != 0: 
+        laser_x, laser_y = int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])
+    else:
+        laser_x, laser_y = int(max_loc[0]), int(max_loc[1])
+    
+    cv2.drawMarker(image, (laser_x, laser_y), (255, 0, 0), cv2.MARKER_CROSS, 20, 2)
+    return laser_x, laser_y
+
+def move_motor_and_wait(oUSB, strDeviceKey, channel, steps):
+    if steps == 0: return
+    strBldr = StringBuilder(128)
+    oUSB.Query(strDeviceKey, f"{channel}PR{steps}", strBldr)
+    
+    is_moving = True
+    while is_moving:
+        strBldr.Remove(0, strBldr.Length)
+        oUSB.Query(strDeviceKey, f"{channel}MD?", strBldr)
+        if strBldr.ToString().strip() == "1":
+            is_moving = False
+        else:
+            time.sleep(0.02)
+
+def adjust_hardware_alignment(oUSB, strDeviceKey, delta_x, delta_y, actuator_num):
+    GAIN = 0.5 
+    MIN_STEPS = 15 
+
+    if actuator_num == 1:
+        CH_X, CH_Y = 1, 2
+        STEPS_PER_PIXEL_X, STEPS_PER_PIXEL_Y = 20.0, -20.0
+    else:
+        CH_X, CH_Y = 3, 4
+        STEPS_PER_PIXEL_X, STEPS_PER_PIXEL_Y = 20.0, -20.0
+
+    steps_x = int(delta_x * STEPS_PER_PIXEL_X * GAIN)
+    steps_y = int(delta_y * STEPS_PER_PIXEL_Y * GAIN)
+
+    if 0 < steps_x < MIN_STEPS: steps_x = MIN_STEPS
+    elif 0 > steps_x > -MIN_STEPS: steps_x = -MIN_STEPS
+
+    if 0 < steps_y < MIN_STEPS: steps_y = MIN_STEPS
+    elif 0 > steps_y > -MIN_STEPS: steps_y = -MIN_STEPS
+
+    if steps_x != 0: move_motor_and_wait(oUSB, strDeviceKey, CH_X, steps_x)
+    if steps_y != 0: move_motor_and_wait(oUSB, strDeviceKey, CH_Y, steps_y)
+
+# ==========================================
+# 2. THE HARDWARE THREAD (The Bridge)
+# ==========================================
+class HardwareThread(QThread):
+    """
+    Runs the hardware loop in the background. Emits frames to the GUI.
+    """
+    # Signals to send data back to the main GUI
+    frame_ready = pyqtSignal(int, np.ndarray)  # Sends (camera_index, image_data)
+    log_msg = pyqtSignal(str)                  # Sends text to the log tab
+    status_msg = pyqtSignal(str)               # Updates the status banner
+
+    def __init__(self):
+        super().__init__()
+        self.is_running = True
+        self.is_aligning = False  # Controlled by GUI Start/Stop buttons
+
+    def run(self):
+        ALIGNMENT_TOLERANCE_PX = 3 
+        
+        # --- INIT MOTORS ---
+        try:
+            self.oUSB = USB(True)
+            if not self.oUSB.OpenDevices(0, True):
+                self.log_msg.emit("ERROR: Could not open Newport USB devices.")
+                return
+            
+            oDeviceTable = self.oUSB.GetDeviceTable()
+            oEnumerator = oDeviceTable.GetEnumerator()
+            oEnumerator.MoveNext()
+            self.strDeviceKey = str(oEnumerator.Key)
+            self.log_msg.emit(f"Connected Newport Controller: {self.strDeviceKey}")
+        except Exception as e:
+            self.log_msg.emit(f"Hardware init skipped or failed: {e}")
+            return
+
+        # --- INIT CAMERAS ---
+        try:
+            tlFactory = pylon.TlFactory.GetInstance()
+            devices = tlFactory.EnumerateDevices()
+            
+            CAM1_SN = "25191527" 
+            CAM2_SN = "25191524" 
+            
+            self.cameras = pylon.InstantCameraArray(2)
+            cam1_found, cam2_found = False, False
+            
+            for dev in devices:
+                sn = dev.GetSerialNumber()
+                if sn == CAM1_SN:
+                    self.cameras[0].Attach(tlFactory.CreateDevice(dev))
+                    self.cameras[0].SetCameraContext(0)
+                    cam1_found = True
+                elif sn == CAM2_SN:
+                    self.cameras[1].Attach(tlFactory.CreateDevice(dev))
+                    self.cameras[1].SetCameraContext(1)
+                    cam2_found = True
+                    
+            if not (cam1_found and cam2_found):
+                self.log_msg.emit("ERROR: Could not find both cameras!")
+                return
+
+            self.cameras.Open()
+            for i, cam in enumerate(self.cameras):
+                # We wrap each setting individually. 
+                # If your specific camera doesn't have "ExposureAuto", it just skips it instead of crashing.
+                try:
+                    cam.ExposureAuto.SetValue("Off")
+                except: pass
+                
+                try:
+                    cam.ExposureTime.SetValue(7000.0)
+                except: 
+                    try: cam.ExposureTimeAbs.SetValue(7000.0) # Fallback for older camera models
+                    except: pass
+                    
+                try:
+                    cam.GainAuto.SetValue("Off")
+                except: pass
+                
+                try:
+                    cam.Gain.SetValue(0.0)
+                except: 
+                    try: cam.GainRaw.SetValue(0) # Fallback for older camera models
+                    except: pass
+
+            self.cameras.StartGrabbing(pylon.GrabStrategy_LatestImageOnly, pylon.GrabLoop_ProvidedByUser)
+            self.log_msg.emit("Cameras started. Waiting for frames...")
+
+            latest_frames = {0: None, 1: None}
+
+            # --- THE CONTINUOUS LOOP ---
+            while self.is_running and self.cameras.IsGrabbing():
+                grab_result = self.cameras.RetrieveResult(5000, pylon.TimeoutHandling_ThrowException)
+
+                if grab_result.GrabSucceeded():
+                    cam_idx = grab_result.GetCameraContext()
+                    raw_image = grab_result.Array
+                    image = cv2.cvtColor(raw_image, cv2.COLOR_GRAY2BGR) if len(raw_image.shape) == 2 else raw_image.copy()
+                    latest_frames[cam_idx] = image
+                grab_result.Release()
+
+                # Process logic ONLY when we have a fresh frame from both cameras
+                if latest_frames[0] is not None and latest_frames[1] is not None:
+                    img1, img2 = latest_frames[0], latest_frames[1]
+
+                    # Find irises and lasers
+                    i1_x, i1_y, r1 = find_iris_grid(img1)
+                    l1_x, l1_y = find_laser_center(img1, i1_x, i1_y, r1)
+                    
+                    cam1_aligned, err1_x, err1_y = False, 0, 0
+                    if i1_x is not None and l1_x is not None:
+                        err1_x, err1_y = l1_x - i1_x, l1_y - i1_y
+                        cv2.line(img1, (i1_x, i1_y), (l1_x, l1_y), (0, 255, 255), 2)
+                        cam1_aligned = (abs(err1_x) <= ALIGNMENT_TOLERANCE_PX and abs(err1_y) <= ALIGNMENT_TOLERANCE_PX)
+
+                    i2_x, i2_y, r2 = find_iris_grid(img2)
+                    l2_x, l2_y = find_laser_center(img2, i2_x, i2_y, r2)
+                    
+                    cam2_aligned, err2_x, err2_y = False, 0, 0
+                    if i2_x is not None and l2_x is not None:
+                        err2_x, err2_y = l2_x - i2_x, l2_y - i2_y
+                        cv2.line(img2, (i2_x, i2_y), (l2_x, l2_y), (0, 255, 255), 2)
+                        cam2_aligned = (abs(err2_x) <= ALIGNMENT_TOLERANCE_PX and abs(err2_y) <= ALIGNMENT_TOLERANCE_PX)
+
+                    # ALIGNMENT STATE MACHINE (Only moves if GUI Start button clicked)
+                    if self.is_aligning:
+                        if l1_x is None:
+                            cv2.putText(img1, "BEAM LOST - HOLDING M1", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 3)
+                        elif not cam1_aligned:
+                            cv2.putText(img1, "ALIGNING M1...", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 165, 255), 3)
+                            adjust_hardware_alignment(self.oUSB, self.strDeviceKey, err1_x, err1_y, 1)
+                        elif cam1_aligned and not cam2_aligned:
+                            cv2.putText(img1, "M1 ALIGNED", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 3)
+                            cv2.putText(img2, "ALIGNING M2...", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 165, 255), 3)
+                            adjust_hardware_alignment(self.oUSB, self.strDeviceKey, err2_x, err2_y, 2)
+                        elif cam1_aligned and cam2_aligned:
+                            cv2.putText(img1, "SYSTEM ALIGNED", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 3)
+                            cv2.putText(img2, "SYSTEM ALIGNED", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 3)
+
+                    # Send the frames to the GUI to be displayed
+                    self.frame_ready.emit(0, img1)
+                    self.frame_ready.emit(1, img2)
+
+                    latest_frames = {0: None, 1: None} # Reset buffer
+
+        except Exception as e:
+            self.log_msg.emit(f"Camera Loop Error: {e}")
+
+    def stop(self):
+        self.is_running = False
+        self.wait() # Wait for thread to finish safely
+        try:
+            self.cameras.StopGrabbing()
+            self.cameras.Close()
+            self.oUSB.CloseDevices()
+        except: pass
+
+# ==========================================
+# 3. GUI CLASSES
+# ==========================================
+class ClickableCameraView(QLabel):
+    clicked = pyqtSignal(str, int, int)
+
+    def __init__(self, camera_name):
+        super().__init__()
+        self.camera_name = camera_name
+        self.setText(f"{camera_name}\nLoading camera feed...")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(400, 300)
+        self.setStyleSheet("background-color: black; color: white; border: 2px solid gray;")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            x, y = int(event.position().x()), int(event.position().y())
+            self.clicked.emit(self.camera_name, x, y)
+
+    def update_image(self, cv_img):
+        """Converts OpenCV image to PyQt format and displays it."""
+        rgb_image = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb_image.shape
+        bytes_per_line = ch * w
+        qt_image = QImage(rgb_image.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
+        pixmap = QPixmap.fromImage(qt_image)
+        # Scale to fit window without stretching
+        self.setPixmap(pixmap.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+# (SettingsDialog remains mostly unchanged from your code, minimized here for brevity)
+class SettingsDialog(QDialog):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Settings")
+        layout = QFormLayout()
+        self.gain_input = QDoubleSpinBox()
+        layout.addRow("Gain:", self.gain_input)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.setLayout(layout)
+
+class AlignerApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Laser Alignment System")
+        self.setGeometry(100, 100, 1100, 650)
+        
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        main_layout = QHBoxLayout()
+        central_widget.setLayout(main_layout)
+
+        # Tabs
+        self.tabs = QTabWidget()
+        main_layout.addWidget(self.tabs)
+        self.tabs.addTab(self.create_camera_tab(), "Cameras")
+        self.tabs.addTab(self.create_logs_tab(), "Logs")
+
+        # Control Panel
+        alignment_panel = self.create_alignment_panel()
+        main_layout.addWidget(alignment_panel)
+
+        # --- START THE HARDWARE THREAD ---
+        self.hw_thread = HardwareThread()
+        self.hw_thread.frame_ready.connect(self.display_camera_frame)
+        self.hw_thread.log_msg.connect(self.log)
+        self.hw_thread.status_msg.connect(self.set_status_message)
+        self.hw_thread.start() # Starts running in background immediately
+
+    def create_camera_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout()
+        tab.setLayout(layout)
+        
+        self.camera_status_label = QLabel("Cameras warming up...")
+        self.camera_status_label.setStyleSheet("background-color: #2b2b2b; color: white; padding: 10px; font-weight: bold;")
+        layout.addWidget(self.camera_status_label)
+
+        camera_row = QHBoxLayout()
+        self.cam1_view = ClickableCameraView("Camera 1")
+        self.cam2_view = ClickableCameraView("Camera 2")
+        
+        camera_row.addWidget(self.cam1_view)
+        camera_row.addWidget(self.cam2_view)
+        layout.addLayout(camera_row)
+        return tab
+
+    def create_logs_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout()
+        tab.setLayout(layout)
+        self.log_box = QTextEdit()
+        self.log_box.setReadOnly(True)
+        layout.addWidget(self.log_box)
+        return tab
+
+    def create_alignment_panel(self):
+        panel = QFrame()
+        panel.setFixedWidth(280)
+        layout = QVBoxLayout()
+        panel.setLayout(layout)
+
+        layout.addWidget(QLabel("<b>Alignment Controls</b>"))
+        
+        start_btn = QPushButton("Start Auto-Alignment")
+        stop_btn = QPushButton("Stop Alignment")
+        
+        start_btn.clicked.connect(self.start_alignment)
+        stop_btn.clicked.connect(self.stop_alignment)
+        
+        layout.addWidget(start_btn)
+        layout.addWidget(stop_btn)
+        layout.addStretch()
+        return panel
+
+    def display_camera_frame(self, cam_index, img_data):
+        """Receives frames from the hardware thread and passes them to the correct label."""
+        if cam_index == 0:
+            self.cam1_view.update_image(img_data)
+        elif cam_index == 1:
+            self.cam2_view.update_image(img_data)
+
+    def start_alignment(self):
+        self.hw_thread.is_aligning = True
+        self.set_status_message("Auto-Alignment Running...")
+        self.log("Started alignment algorithm.")
+
+    def stop_alignment(self):
+        self.hw_thread.is_aligning = False
+        self.set_status_message("Alignment Stopped. Holding position.")
+        self.log("Stopped alignment.")
+
+    def set_status_message(self, msg):
+        self.camera_status_label.setText(msg)
+
+    def log(self, msg):
+        self.log_box.append(msg)
+        print(msg)
+
+    def closeEvent(self, event):
+        """Runs automatically when you close the window (click the X)."""
+        self.log("Shutting down hardware cleanly...")
+        self.hw_thread.stop()
+        event.accept()
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = AlignerApp()
+    window.show()
+    sys.exit(app.exec())
